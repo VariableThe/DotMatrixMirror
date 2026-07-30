@@ -15,10 +15,10 @@ DIM      = "#1A1A1A"
 ACCENT   = "#00FF41"
 
 # ── Application ────────────────────────────────────────────────────────────────
-class NothingMirror:
+class DotMatrixMirror:
     def __init__(self, root):
         self.root = root
-        self.root.title("Nothing Mirror")
+        self.root.title("DotMatrix Mirror")
         self.root.configure(bg=BG)
         self.root.resizable(False, False)
 
@@ -45,7 +45,7 @@ class NothingMirror:
         outer.pack(padx=24, pady=24)
 
         # title
-        tk.Label(outer, text="NOTHING MIRROR",
+        tk.Label(outer, text="DOTMATRIX MIRROR",
                  font=("Courier", 22, "bold"),
                  bg=BG, fg=FG).pack()
 
@@ -199,6 +199,6 @@ class NothingMirror:
 # ── entry ──────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     root = tk.Tk()
-    app = NothingMirror(root)
+    app = DotMatrixMirror(root)
     root.protocol("WM_DELETE_WINDOW", app._quit)
     root.mainloop()
