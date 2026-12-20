@@ -5,7 +5,7 @@ import { Camera } from "lucide-react";
 
 type Mode = "ambient" | "interactive";
 type Glyph = "circle" | "square" | "ring";
-type Stage = "idle" | "busy" | "mirror";
+type Stage = "idle" | "starting" | "opening" | "mirror" | "closing";
 
 interface DotMatrixMirrorProps {
   mode?: Mode;
@@ -64,9 +64,54 @@ function fluidValue(nx: number, ny: number, t: number): number {
   return 128 + (a * 30 + b * 26 + c * 38);
 }
 
+function useCameraStream() {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const requestRef = useRef(0);
+
+  const stopStream = useCallback(() => {
+    requestRef.current++;
+    if (!streamRef.current) return;
+    streamRef.current.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+  }, []);
+
+  useEffect(() => stopStream, [stopStream]);
+
+  const startStream = useCallback(async (onGranted?: () => void) => {
+    // A manual start can supersede a pending restore. getUserMedia can't be cancelled.
+    stopStream();
+    const request = requestRef.current;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      const video = videoRef.current;
+      if (!video || request !== requestRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return false;
+      }
+      streamRef.current = stream;
+      onGranted?.();
+      video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+      await video.play();
+      return request === requestRef.current;
+    } catch (error) {
+      if (request !== requestRef.current || !videoRef.current) return false;
+      stopStream();
+      throw error;
+    }
+  }, [stopStream]);
+
+  return { videoRef, startStream, stopStream };
+}
+
 // ─── Ambient landing backdrop ────────────────────────────────────────────────
-// Idle: fluid + pointer-reactive dot field. On camera start the dots collect
-// into one orb on the right, hold, then bloom into a circular live mirror.
+// The canvas stays blank until the camera is playing.
 
 function AmbientMirror({
   cols,
@@ -78,16 +123,11 @@ function AmbientMirror({
   className: string;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const { videoRef, startStream, stopStream } = useCameraStream();
   const sampleRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const rafRef = useRef(0);
   const visibleRef = useRef(true);
   // Reveal progress: 0 = hidden, 1 = circular mirror fully formed
   const progressRef = useRef(0);
-  const targetRef = useRef(0);
-  const liveRef = useRef(false);
-  const stageRef = useRef<Stage>("idle");
 
   const [stage, setStage] = useState<Stage>("idle");
   const [note, setNote] = useState<string | null>(null);
@@ -95,114 +135,64 @@ function AmbientMirror({
     () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
   );
 
-  const setStageBoth = useCallback(
-    (s: Stage) => {
-      stageRef.current = s;
-      setStage(s);
-      onMirrorChange?.(s !== "idle");
-    },
-    [onMirrorChange]
-  );
+  // Updating the host callback must not restart the restore effect.
+  const changeRef = useRef(onMirrorChange);
+  useEffect(() => {
+    changeRef.current = onMirrorChange;
+  }, [onMirrorChange]);
 
-  const stopTracks = useCallback(() => {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    liveRef.current = false;
-    if (videoRef.current) videoRef.current.srcObject = null;
+  const changeStage = useCallback((next: Stage) => {
+    setStage(next);
+    changeRef.current?.(next !== "idle");
   }, []);
 
-  const handleCamera = useCallback(async () => {
-    if (stageRef.current === "busy") return;
-    if (stageRef.current === "mirror") {
-      // Fade the mirror out
-      targetRef.current = 0;
-      setStageBoth("busy");
-      window.setTimeout(stopTracks, 700);
-      setNote(null);
-      return;
-    }
-    setNote(null);
-    setStageBoth("busy");
-
+  const openCamera = useCallback(async (restore: boolean) => {
     if (!navigator.mediaDevices?.getUserMedia) {
-      setStageBoth("idle");
-      setNote("Camera API not available in this browser.");
+      if (!restore) setNote("Camera API not available in this browser.");
       return;
     }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      });
-      try {
-        window.localStorage.setItem(STORE_KEY, "granted");
-      } catch {
-        /* storage unavailable — mirror still works for this visit */
-      }
-      streamRef.current = stream;
-      const video = videoRef.current;
-      if (video) {
-        video.srcObject = stream;
-        video.muted = true;
-        video.playsInline = true;
-        await video.play().catch(() => undefined);
-        liveRef.current = true;
-      }
-      // Reveal only once frames are actually flowing
-      targetRef.current = 1;
-      if (reducedMotion) progressRef.current = 1;
-    } catch {
-      try {
-        window.localStorage.setItem(STORE_KEY, "denied");
-      } catch {
-        /* ignore */
-      }
-      setStageBoth("idle");
-      setNote("Camera blocked. Tap the button to retry.");
+    if (!restore) {
+      setNote(null);
+      changeStage("starting");
     }
-  }, [reducedMotion, setStageBoth, stopTracks]);
+    let granted = false;
+    try {
+      const playing = await startStream(() => {
+        granted = true;
+        if (restore) {
+          changeStage("starting");
+          return;
+        }
+        try {
+          window.localStorage.setItem(STORE_KEY, "granted");
+        } catch {
+          /* storage unavailable — mirror still works for this visit */
+        }
+      });
+      if (playing) setStage("opening");
+    } catch {
+      changeStage("idle");
+      if (restore) return;
+      if (!granted) {
+        try {
+          window.localStorage.setItem(STORE_KEY, "denied");
+        } catch {
+          /* ignore */
+        }
+      }
+      setNote(granted ? "Could not play camera. Tap the button to retry." : "Camera blocked. Tap the button to retry.");
+    }
+  }, [changeStage, startStream]);
 
   // Silent restore on revisit when permission was already granted
   useEffect(() => {
-    let cancelled = false;
     try {
       if (window.localStorage.getItem(STORE_KEY) !== "granted") return;
     } catch {
       return;
     }
-    if (!navigator.mediaDevices?.getUserMedia) return;
-    (async () => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
-          audio: false,
-        });
-        if (cancelled) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        targetRef.current = 1;
-        setStageBoth("busy");
-        streamRef.current = stream;
-        const video = videoRef.current;
-        if (video) {
-          video.srcObject = stream;
-          video.muted = true;
-          video.playsInline = true;
-          await video.play().catch(() => undefined);
-          liveRef.current = true;
-        }
-      } catch {
-        if (!cancelled) {
-          targetRef.current = 0;
-          setStageBoth("idle");
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [setStageBoth]);
+    void openCamera(true);
+  }, [openCamera]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -216,14 +206,19 @@ function AmbientMirror({
 
   // Render loop
   useEffect(() => {
+    if (stage === "idle" || stage === "starting") return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
     if (!sampleRef.current) sampleRef.current = document.createElement("canvas");
     const sample = sampleRef.current;
     const sctx = sample.getContext("2d", { willReadFrequently: true });
-    if (!sctx) return;
+    if (!ctx || !sctx) {
+      stopStream();
+      changeStage("idle");
+      setNote("Canvas unavailable in this browser.");
+      return;
+    }
 
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     let last = performance.now();
@@ -234,9 +229,23 @@ function AmbientMirror({
     let lastFgCheck = 0;
     const step = reducedMotion ? 1 : 0;
 
+    let frame: number;
+    let closeTimer: number | undefined;
+    const cancelRender = () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(closeTimer);
+    };
+    const finishClose = () => {
+      cancelRender();
+      progressRef.current = 0;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      stopStream();
+      changeStage("idle");
+    };
+
     const render = (now: number) => {
-      rafRef.current = requestAnimationFrame(render);
       if (!visibleRef.current) {
+        frame = requestAnimationFrame(render);
         last = now;
         return;
       }
@@ -248,17 +257,17 @@ function AmbientMirror({
       }
 
       // Reveal progress: 0 = hidden, 1 = mirror fully formed
-      const target = targetRef.current;
       let p = progressRef.current;
-      if (target === 1 && p < 1) {
-        p = Math.min(1, p + (step || dt / 850));
-        progressRef.current = p;
-        if (p >= 1 && stageRef.current !== "mirror") setStageBoth("mirror");
-      } else if (target === 0 && p > 0) {
+      if (stage === "closing") {
         p = Math.max(0, p - (step || dt / 600));
         progressRef.current = p;
-        if (p <= 0 && stageRef.current !== "idle") setStageBoth("idle");
+        if (p <= 0) return finishClose();
+      } else if (p < 1) {
+        p = Math.min(1, p + (step || dt / 850));
+        progressRef.current = p;
+        if (p >= 1) changeStage("mirror");
       }
+      frame = requestAnimationFrame(render);
 
       const rect = canvas.getBoundingClientRect();
       const cssW = Math.max(1, rect.width);
@@ -270,7 +279,6 @@ function AmbientMirror({
         canvas.height = H;
       }
       ctx.clearRect(0, 0, W, H);
-      if (p <= 0) return;
 
       // Disk anchor: right side on wide screens, bottom-center on narrow.
       const narrow = cssW < 700;
@@ -282,7 +290,7 @@ function AmbientMirror({
 
       // Center-crop the video so a centered sitter lands in the disk center.
       const video = videoRef.current;
-      const live = liveRef.current && video && video.readyState >= 2 && video.videoWidth > 0;
+      const live = video && video.readyState >= 2 && video.videoWidth > 0;
       let grid: Uint8ClampedArray | null = null;
       let SN = 0;
       if (live && video) {
@@ -337,11 +345,11 @@ function AmbientMirror({
       }
     };
 
-    rafRef.current = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafRef.current);
-  }, [cols, reducedMotion, setStageBoth]);
-
-  useEffect(() => stopTracks, [stopTracks]);
+    frame = requestAnimationFrame(render);
+    // Release the camera even if frames are suspended during the fade.
+    if (stage === "closing") closeTimer = window.setTimeout(finishClose, 700);
+    return cancelRender;
+  }, [cols, reducedMotion, stage, changeStage, stopStream, videoRef]);
 
   return (
     <div className={`pointer-events-none absolute inset-0 ${className}`}>
@@ -350,27 +358,27 @@ function AmbientMirror({
       <div className="pointer-events-auto absolute bottom-5 right-5 z-20 flex flex-col items-end gap-2">
         {note && <p className="max-w-[240px] text-right font-mono text-[11px] text-foreground/50">{note}</p>}
         <button
-          onClick={handleCamera}
+          disabled={stage !== "idle" && stage !== "mirror"}
+          onClick={() => (stage === "mirror" ? changeStage("closing") : openCamera(false))}
           aria-label={stage === "mirror" ? "Close camera mirror" : "Open camera mirror"}
           className="flex h-11 w-11 items-center justify-center rounded-full border border-foreground/25 bg-background/70 text-foreground/70 backdrop-blur transition-all hover:border-primary hover:text-primary"
         >
           <Camera size={18} />
         </button>
         <span className="font-mono text-[10px] uppercase tracking-widest text-foreground/35">
-          {stage === "mirror" ? "mirror live" : stage === "busy" ? "…" : "mirror"}
+          {stage === "mirror" ? "mirror live" : stage === "idle" ? "mirror" : "…"}
         </span>
       </div>
     </div>
   );
 }
 
-// ─── Interactive full-page mirror (unchanged behavior) ───────────────────────
+// ─── Interactive full-page mirror ────────────────────────────────────────────
 
 function InteractiveMirror({ cols, className }: { cols: number; className: string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const { videoRef, startStream, stopStream } = useCameraStream();
   const sampleRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number>(0);
   const visibleRef = useRef(true);
   const frameRef = useRef({ last: 0, count: 0 });
@@ -390,11 +398,9 @@ function InteractiveMirror({ cols, className }: { cols: number; className: strin
   }, [camera]);
 
   const stopCamera = useCallback(() => {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    if (videoRef.current) videoRef.current.srcObject = null;
-    setCamera((c) => (c === "live" || c === "starting" ? "off" : c));
-  }, []);
+    stopStream();
+    setCamera("off");
+  }, [stopStream]);
 
   const startCamera = useCallback(async () => {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -405,18 +411,7 @@ function InteractiveMirror({ cols, className }: { cols: number; className: strin
     setCamera("starting");
     setError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      const video = videoRef.current;
-      if (!video) return;
-      video.srcObject = stream;
-      video.muted = true;
-      video.playsInline = true;
-      await video.play();
-      setCamera("live");
+      if (await startStream()) setCamera("live");
     } catch (e) {
       const name = e instanceof DOMException ? e.name : "";
       setCamera("denied");
@@ -426,7 +421,7 @@ function InteractiveMirror({ cols, className }: { cols: number; className: strin
           : "Could not open camera. Showing demo pattern instead."
       );
     }
-  }, []);
+  }, [startStream]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -537,9 +532,7 @@ function InteractiveMirror({ cols, className }: { cols: number; className: strin
 
     rafRef.current = requestAnimationFrame(render);
     return () => cancelAnimationFrame(rafRef.current);
-  }, []);
-
-  useEffect(() => stopCamera, [stopCamera]);
+  }, [videoRef]);
 
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setSettings((s) => ({ ...s, [k]: v }));
 
@@ -594,6 +587,7 @@ function InteractiveMirror({ cols, className }: { cols: number; className: strin
         ) : (
           <button
             onClick={startCamera}
+            disabled={camera === "starting"}
             className="bg-foreground px-4 py-2 font-mono text-xs uppercase tracking-widest text-background transition-opacity hover:opacity-85"
           >
             {camera === "starting" ? "Starting…" : "Start camera"}
